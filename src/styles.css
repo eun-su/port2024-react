@@ -106,3 +106,11 @@ footer{display:flex;justify-content:space-between;gap:20px;color:var(--muted);fo
 .modeButton.active{border-color:var(--accent);background:#152118;color:#effff0;box-shadow:0 0 0 1px rgba(43,238,52,.18) inset}
 .modeButton.active strong{color:var(--accent)}
 @media(max-width:760px){.modeHeader{align-items:flex-start;flex-direction:column}.playAllButton{width:100%}.modeButtons{grid-template-columns:1fr}}
+
+
+/* v1.8 command queue status */
+.commandStatus{margin-top:10px;display:flex;justify-content:space-between;align-items:center;gap:12px;padding:9px 11px;border:1px solid var(--line);border-radius:9px;background:#101314;color:var(--muted);font-size:11px}
+.commandStatus strong{font-size:10px;color:#7e888a;letter-spacing:.03em}
+.commandStatus.busy{border-color:#355638;background:#111b13;color:#d9fddb}
+.commandStatus.busy strong{color:var(--accent)}
+.volumeCard input[type=range]:disabled{opacity:.45;cursor:not-allowed}

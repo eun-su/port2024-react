@@ -1,18 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
-const VERSION = '1.7'
-const SETTINGS_KEY = 'eventBgmSettings17'
-const KEYMAP_KEY = 'eventBgmKeymap17'
+const VERSION = '1.8'
+const SETTINGS_KEY = 'eventBgmSettings18'
+const KEYMAP_KEY = 'eventBgmKeymap18'
 const QUICK_SEC = 1.5
 
 const DEFAULT_SETTINGS = {
-  fadeOutSec: 3,
-  fadeOutTarget: 10,
-  fadeInSec: 3,
-  fadeInTarget: 60,
+  fadeOutSec: 1.5,
+  fadeOutTarget: 5,
+  fadeInSec: 1.5,
+  fadeInTarget: 20,
   autoFadeSec: 1.5,
-  resumeVolume: 50,
-  currentVolume: 50,
+  resumeVolume: 10,
   playbackMode: 'single',
 }
 
@@ -82,12 +81,35 @@ export default function App() {
   const deckBRef = useRef(null)
   const activeDeckRef = useRef('A')
   const fadeFrameRef = useRef(null)
+  const transitionResolveRef = useRef(null)
   const fileInputRef = useRef(null)
   const draggedIndexRef = useRef(null)
   const switchingRef = useRef(false)
 
+  // Single-slot command queue:
+  // while one transition is running, remember only the FIRST next command.
+  // any additional input during the same transition window is ignored.
+  const commandBusyRef = useRef(false)
+  const queuedCommandRef = useRef(null)
+  const commandExecutorsRef = useRef({})
+  const executeCommandRef = useRef(null)
+
+  const tracksRef = useRef([])
+  const currentIndexRef = useRef(-1)
+  const selectedIndexRef = useRef(-1)
+  const isPlayingRef = useRef(false)
+  const settingsRef = useRef(null)
+  const savedSettingsRef = useRef(null)
+
   const loadedSettings = useMemo(() => loadLocal(SETTINGS_KEY, DEFAULT_SETTINGS), [])
   const loadedKeymap = useMemo(() => loadLocal(KEYMAP_KEY, DEFAULT_KEYMAP), [])
+
+  // Current-track-only volume memory.
+  // - Same track Pause/Stop -> Play: restore this track's last commanded volume.
+  // - When changing to another track: reset to the SAVED global resumeVolume.
+  const trackLastVolumeRef = useRef(
+    clamp(loadedSettings.resumeVolume ?? DEFAULT_SETTINGS.resumeVolume, 0, 100),
+  )
 
   const [tracks, setTracks] = useState([])
   const [currentIndex, setCurrentIndex] = useState(-1)
@@ -100,8 +122,16 @@ export default function App() {
   const [bindingAction, setBindingAction] = useState(null)
   const [currentTime, setCurrentTime] = useState(0)
   const [duration, setDuration] = useState(0)
-  const [liveVolume, setLiveVolumeState] = useState(clamp(loadedSettings.currentVolume, 0, 100))
+  const [liveVolume, setLiveVolumeState] = useState(clamp(loadedSettings.resumeVolume ?? 10, 0, 100))
   const [dragOverIndex, setDragOverIndex] = useState(null)
+  const [commandStatus, setCommandStatus] = useState({ busy: false, current: '', queued: '' })
+
+  tracksRef.current = tracks
+  currentIndexRef.current = currentIndex
+  selectedIndexRef.current = selectedIndex
+  isPlayingRef.current = isPlaying
+  settingsRef.current = settings
+  savedSettingsRef.current = savedSettings
 
   const currentTrack = currentIndex >= 0 ? tracks[currentIndex] : null
   const dirty = useMemo(
@@ -113,73 +143,120 @@ export default function App() {
     ? settings.playbackMode
     : 'single'
 
+  const setCurrentIndexSync = useCallback((value) => {
+    currentIndexRef.current = value
+    setCurrentIndex(value)
+  }, [])
+
+  const setSelectedIndexSync = useCallback((value) => {
+    selectedIndexRef.current = value
+    setSelectedIndex(value)
+  }, [])
+
+  const setIsPlayingSync = useCallback((value) => {
+    isPlayingRef.current = value
+    setIsPlaying(value)
+  }, [])
+
+  const setSettingsSync = useCallback((updater) => {
+    setSettings((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater
+      settingsRef.current = next
+      return next
+    })
+  }, [])
+
   const setPlaybackMode = useCallback((mode) => {
     if (!['single', 'repeat', 'all'].includes(mode)) return
-    setSettings((prev) => ({ ...prev, playbackMode: mode }))
-  }, [])
+    setSettingsSync((prev) => ({ ...prev, playbackMode: mode }))
+  }, [setSettingsSync])
 
   const getDeck = useCallback((name) => (name === 'A' ? deckARef.current : deckBRef.current), [])
   const getActiveAudio = useCallback(() => getDeck(activeDeckRef.current), [getDeck])
   const getStandbyAudio = useCallback(() => getDeck(activeDeckRef.current === 'A' ? 'B' : 'A'), [getDeck])
 
+  const getSavedResumeVolume = useCallback(() => {
+    return clamp(Number(savedSettingsRef.current?.resumeVolume ?? DEFAULT_SETTINGS.resumeVolume), 0, 100)
+  }, [])
+
   useEffect(() => {
     const a = deckARef.current
     const b = deckBRef.current
-    const initialPercent = clamp(loadedSettings.currentVolume, 0, 100)
-    const volume = initialPercent / 100
-    if (a) a.volume = volume
+    if (a) a.volume = 0
     if (b) b.volume = 0
-    setLiveVolumeState(initialPercent)
-  }, [loadedSettings.currentVolume])
+    const savedResume = getSavedResumeVolume()
+    trackLastVolumeRef.current = savedResume
+    setLiveVolumeState(savedResume)
+  }, [getSavedResumeVolume])
 
-  useEffect(() => () => {
-    if (fadeFrameRef.current) cancelAnimationFrame(fadeFrameRef.current)
-  }, [])
-
-  const saveConfig = useCallback(() => {
-    try {
-      localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings))
-      localStorage.setItem(KEYMAP_KEY, JSON.stringify(keymap))
-      setSavedSettings(clone(settings))
-      setSavedKeymap(clone(keymap))
-    } catch (error) {
-      console.warn('[BGM Controller] Save failed:', error)
-    }
-  }, [settings, keymap])
-
-  const cancelFade = useCallback(() => {
+  const abortTransition = useCallback(() => {
     if (fadeFrameRef.current) {
       cancelAnimationFrame(fadeFrameRef.current)
       fadeFrameRef.current = null
     }
+    if (transitionResolveRef.current) {
+      const resolve = transitionResolveRef.current
+      transitionResolveRef.current = null
+      resolve()
+    }
   }, [])
 
-  const setLiveVolume = useCallback((percent, updateSetting = true) => {
+  useEffect(() => () => abortTransition(), [abortTransition])
+
+  const saveConfig = useCallback(() => {
+    try {
+      const normalized = {
+        ...settingsRef.current,
+        fadeOutSec: Math.max(0.1, Number(settingsRef.current.fadeOutSec) || DEFAULT_SETTINGS.fadeOutSec),
+        fadeOutTarget: clamp(Number(settingsRef.current.fadeOutTarget), 0, 100),
+        fadeInSec: Math.max(0.1, Number(settingsRef.current.fadeInSec) || DEFAULT_SETTINGS.fadeInSec),
+        fadeInTarget: clamp(Number(settingsRef.current.fadeInTarget), 0, 100),
+        autoFadeSec: Math.max(0, Number(settingsRef.current.autoFadeSec) || 0),
+        resumeVolume: clamp(Number(settingsRef.current.resumeVolume), 0, 100),
+      }
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(normalized))
+      localStorage.setItem(KEYMAP_KEY, JSON.stringify(keymap))
+      settingsRef.current = normalized
+      savedSettingsRef.current = clone(normalized)
+      setSettings(normalized)
+      setSavedSettings(clone(normalized))
+      setSavedKeymap(clone(keymap))
+    } catch (error) {
+      console.warn('[BGM Controller] Save failed:', error)
+    }
+  }, [keymap])
+
+  const setLiveVolume = useCallback((percent) => {
+    if (commandBusyRef.current) return
     const audio = getActiveAudio()
-    if (!audio) return
     const value = clamp(Number(percent) || 0, 0, 100)
-    audio.volume = value / 100
+    if (audio) audio.volume = value / 100
+    if (currentIndexRef.current >= 0) {
+      trackLastVolumeRef.current = value
+    }
     setLiveVolumeState(value)
-    if (updateSetting) setSettings((prev) => ({ ...prev, currentVolume: Math.round(value) }))
   }, [getActiveAudio])
 
-  const fadeAudio = useCallback((audio, targetPercent, seconds, callback, onFrame) => {
-    if (!audio) return
-    cancelFade()
+  const animateAudio = useCallback((audio, targetPercent, seconds, onFrame) => new Promise((resolve) => {
+    if (!audio) {
+      resolve()
+      return
+    }
 
     const target = clamp(Number(targetPercent) || 0, 0, 100) / 100
-    const start = audio.volume
+    const start = clamp(audio.volume, 0, 1)
     const sec = Math.max(0, Number(seconds) || 0)
 
     if (sec === 0 || Math.abs(target - start) < 0.0001) {
       audio.volume = target
       onFrame?.(target * 100)
-      callback?.()
+      resolve()
       return
     }
 
     const started = performance.now()
     const total = sec * 1000
+    transitionResolveRef.current = resolve
 
     const tick = (now) => {
       const t = Math.min(1, (now - started) / total)
@@ -191,56 +268,53 @@ export default function App() {
         fadeFrameRef.current = requestAnimationFrame(tick)
       } else {
         fadeFrameRef.current = null
+        transitionResolveRef.current = null
         audio.volume = target
         onFrame?.(target * 100)
-        callback?.()
+        resolve()
       }
     }
 
     fadeFrameRef.current = requestAnimationFrame(tick)
-  }, [cancelFade])
+  }), [])
 
-  const fadeActiveTo = useCallback((targetPercent, seconds, callback, updateSetting = true) => {
+  const animateActiveTo = useCallback(async (targetPercent, seconds) => {
     const audio = getActiveAudio()
     if (!audio) return
-    fadeAudio(audio, targetPercent, seconds, () => {
-      const finalValue = Math.round(clamp(Number(targetPercent) || 0, 0, 100))
-      setLiveVolumeState(finalValue)
-      if (updateSetting) setSettings((prev) => ({ ...prev, currentVolume: finalValue }))
-      callback?.()
-    }, (percent) => {
+    await animateAudio(audio, targetPercent, seconds, (percent) => {
       setLiveVolumeState(clamp(percent, 0, 100))
     })
-  }, [getActiveAudio, fadeAudio])
+    setLiveVolumeState(clamp(Number(targetPercent) || 0, 0, 100))
+  }, [getActiveAudio, animateAudio])
 
-  const crossfadeToTrack = useCallback(async (index) => {
-    if (switchingRef.current || !tracks[index]) return
+  const executeCrossfadeToTrack = useCallback(async (index, forcedTarget = null) => {
+    const currentTracks = tracksRef.current
+    if (switchingRef.current || !currentTracks[index]) return
 
     const oldAudio = getActiveAudio()
     const newAudio = getStandbyAudio()
     if (!oldAudio || !newAudio) return
 
-    setSelectedIndex(index)
-    if (index === currentIndex && isPlaying && !oldAudio.paused) return
+    setSelectedIndexSync(index)
+    if (index === currentIndexRef.current && isPlayingRef.current && !oldAudio.paused) return
 
     switchingRef.current = true
-    cancelFade()
 
-    const oldVolumePercent = Math.round(oldAudio.volume * 100)
-    setLiveVolumeState(oldVolumePercent)
-    const targetPercent = oldVolumePercent > 0
-      ? oldVolumePercent
-      : clamp(settings.resumeVolume || settings.fadeInTarget || 50, 0, 100)
+    const oldWasPlaying = isPlayingRef.current && !oldAudio.paused
+    const sameTrack = index === currentIndexRef.current
+    const targetPercent = forcedTarget !== null
+      ? clamp(Number(forcedTarget), 0, 100)
+      : sameTrack
+        ? clamp(Number(trackLastVolumeRef.current ?? getSavedResumeVolume()), 0, 100)
+        : getSavedResumeVolume()
 
     newAudio.pause()
-    newAudio.src = tracks[index].url
+    newAudio.src = currentTracks[index].url
     newAudio.currentTime = 0
     newAudio.volume = 0
     newAudio.load()
 
     try {
-      // IMPORTANT: play() is called immediately inside the user's click/keyboard action.
-      // This preserves browser user-activation permission; waiting for the old fade first can be blocked.
       const playPromise = newAudio.play()
       if (playPromise) await playPromise
     } catch (error) {
@@ -249,49 +323,44 @@ export default function App() {
       return
     }
 
-    const oldStart = oldAudio.paused ? 0 : oldAudio.volume
+    const oldStart = oldWasPlaying ? oldAudio.volume : 0
     const newTarget = targetPercent / 100
     const started = performance.now()
     const total = QUICK_SEC * 1000
 
-    const finish = () => {
-      oldAudio.pause()
-      oldAudio.volume = 0
-      activeDeckRef.current = activeDeckRef.current === 'A' ? 'B' : 'A'
-      setCurrentIndex(index)
-      setSelectedIndex(index)
-      setIsPlaying(true)
-      setCurrentTime(newAudio.currentTime || 0)
-      setDuration(Number.isFinite(newAudio.duration) ? newAudio.duration : 0)
-      setLiveVolumeState(targetPercent)
-      setSettings((prev) => ({ ...prev, currentVolume: Math.round(targetPercent) }))
-      switchingRef.current = false
-    }
+    await new Promise((resolve) => {
+      transitionResolveRef.current = resolve
+      const tick = (now) => {
+        const t = Math.min(1, (now - started) / total)
+        const eased = t * t * (3 - 2 * t)
+        oldAudio.volume = clamp(oldStart * (1 - eased), 0, 1)
+        newAudio.volume = clamp(newTarget * eased, 0, 1)
+        setLiveVolumeState(Math.max(oldAudio.volume, newAudio.volume) * 100)
 
-    const tick = (now) => {
-      const t = Math.min(1, (now - started) / total)
-      const eased = t * t * (3 - 2 * t)
-      oldAudio.volume = clamp(oldStart * (1 - eased), 0, 1)
-      newAudio.volume = clamp(newTarget * eased, 0, 1)
-
-      // Visualize the crossfade in real time. The gauge follows the louder deck,
-      // so users can see the handoff instead of a final-value jump.
-      setLiveVolumeState(Math.max(oldAudio.volume, newAudio.volume) * 100)
-
-      if (t < 1) {
-        fadeFrameRef.current = requestAnimationFrame(tick)
-      } else {
-        fadeFrameRef.current = null
-        newAudio.volume = newTarget
-        finish()
+        if (t < 1) {
+          fadeFrameRef.current = requestAnimationFrame(tick)
+        } else {
+          fadeFrameRef.current = null
+          transitionResolveRef.current = null
+          newAudio.volume = newTarget
+          resolve()
+        }
       }
-    }
+      fadeFrameRef.current = requestAnimationFrame(tick)
+    })
 
-    // Show the new row as playing as soon as it has actually started.
-    setCurrentIndex(index)
-    setIsPlaying(true)
-    fadeFrameRef.current = requestAnimationFrame(tick)
-  }, [tracks, currentIndex, isPlaying, settings.resumeVolume, settings.fadeInTarget, getActiveAudio, getStandbyAudio, cancelFade])
+    oldAudio.pause()
+    oldAudio.volume = 0
+    activeDeckRef.current = activeDeckRef.current === 'A' ? 'B' : 'A'
+    setCurrentIndexSync(index)
+    setSelectedIndexSync(index)
+    setIsPlayingSync(true)
+    setCurrentTime(newAudio.currentTime || 0)
+    setDuration(Number.isFinite(newAudio.duration) ? newAudio.duration : 0)
+    trackLastVolumeRef.current = targetPercent
+    setLiveVolumeState(targetPercent)
+    switchingRef.current = false
+  }, [getActiveAudio, getStandbyAudio, getSavedResumeVolume, setCurrentIndexSync, setSelectedIndexSync, setIsPlayingSync])
 
   const addFiles = useCallback((files) => {
     const incoming = [...files]
@@ -301,117 +370,109 @@ export default function App() {
 
     if (!incoming.length) return
     setTracks((prev) => {
-      if (!prev.length) setSelectedIndex(0)
-      return [...prev, ...incoming]
+      const next = [...prev, ...incoming]
+      tracksRef.current = next
+      if (!prev.length) setSelectedIndexSync(0)
+      return next
     })
-  }, [])
+  }, [setSelectedIndexSync])
 
-  const playCurrent = useCallback(async () => {
-    if (currentIndex < 0) {
-      if (selectedIndex >= 0) await crossfadeToTrack(selectedIndex)
+  const executePlay = useCallback(async () => {
+    let index = currentIndexRef.current
+    if (index < 0) {
+      index = selectedIndexRef.current >= 0 ? selectedIndexRef.current : (tracksRef.current.length ? 0 : -1)
+      if (index >= 0) await executeCrossfadeToTrack(index, getSavedResumeVolume())
       return
     }
 
     const audio = getActiveAudio()
     if (!audio) return
-    cancelFade()
-
-    const target = clamp(settings.resumeVolume || settings.fadeInTarget || 50, 0, 100)
-    if (audio.volume === 0) audio.volume = 0
+    const target = clamp(
+      Number(trackLastVolumeRef.current ?? getSavedResumeVolume()),
+      0,
+      100,
+    )
 
     try {
-      const promise = audio.play()
-      if (promise) await promise
-      setIsPlaying(true)
-      if (audio.volume === 0) fadeActiveTo(target, QUICK_SEC)
+      if (audio.paused) {
+        const promise = audio.play()
+        if (promise) await promise
+      }
+      setIsPlayingSync(true)
+      await animateActiveTo(target, QUICK_SEC)
     } catch (error) {
       console.warn('[BGM Controller] Play failed:', error)
     }
-  }, [currentIndex, selectedIndex, crossfadeToTrack, getActiveAudio, cancelFade, settings.resumeVolume, settings.fadeInTarget, fadeActiveTo])
+  }, [executeCrossfadeToTrack, getSavedResumeVolume, getActiveAudio, setIsPlayingSync, animateActiveTo])
 
-  const pauseWithFade = useCallback(() => {
+  const executePause = useCallback(async () => {
     const audio = getActiveAudio()
     if (!audio || audio.paused) return
-    const restore = Math.max(1, Math.round(audio.volume * 100))
-    fadeActiveTo(0, settings.autoFadeSec, () => {
-      audio.pause()
-      setIsPlaying(false)
-      setSettings((prev) => ({ ...prev, resumeVolume: restore, currentVolume: 0 }))
-    }, false)
-  }, [getActiveAudio, fadeActiveTo, settings.autoFadeSec])
+    await animateActiveTo(0, settingsRef.current.autoFadeSec)
+    audio.pause()
+    setIsPlayingSync(false)
+    // IMPORTANT: Pause does NOT overwrite configured/saved resumeVolume.
+  }, [getActiveAudio, animateActiveTo, setIsPlayingSync])
 
-  const stopWithFade = useCallback(() => {
+  const executeStop = useCallback(async () => {
     const audio = getActiveAudio()
-    if (!audio || currentIndex < 0) return
-    const restore = Math.max(1, Math.round(audio.volume * 100))
-    fadeActiveTo(0, settings.autoFadeSec, () => {
-      audio.pause()
-      audio.currentTime = 0
-      setCurrentTime(0)
-      setIsPlaying(false)
-      setSettings((prev) => ({ ...prev, resumeVolume: restore, currentVolume: 0 }))
-    }, false)
-  }, [getActiveAudio, currentIndex, fadeActiveTo, settings.autoFadeSec])
-
-  const replay = useCallback(async () => {
-    const audio = getActiveAudio()
-    if (!audio || currentIndex < 0) return
-    cancelFade()
+    if (!audio || currentIndexRef.current < 0) return
+    await animateActiveTo(0, settingsRef.current.autoFadeSec)
+    audio.pause()
     audio.currentTime = 0
-    const target = clamp(settings.resumeVolume || settings.fadeInTarget || 50, 0, 100)
-    if (audio.volume === 0) audio.volume = 0
+    setCurrentTime(0)
+    setIsPlayingSync(false)
+    // IMPORTANT: Stop does NOT overwrite configured/saved resumeVolume.
+  }, [getActiveAudio, animateActiveTo, setIsPlayingSync])
+
+  const executeReplay = useCallback(async () => {
+    const audio = getActiveAudio()
+    if (!audio || currentIndexRef.current < 0) return
+    audio.currentTime = 0
+    const target = clamp(
+      Number(trackLastVolumeRef.current ?? getSavedResumeVolume()),
+      0,
+      100,
+    )
     try {
-      const promise = audio.play()
-      if (promise) await promise
-      setIsPlaying(true)
-      if (audio.volume === 0) fadeActiveTo(target, QUICK_SEC)
+      if (audio.paused) {
+        const promise = audio.play()
+        if (promise) await promise
+      }
+      setIsPlayingSync(true)
+      await animateActiveTo(target, QUICK_SEC)
     } catch (error) {
       console.warn('[BGM Controller] Replay failed:', error)
     }
-  }, [getActiveAudio, currentIndex, cancelFade, settings.resumeVolume, settings.fadeInTarget, fadeActiveTo])
+  }, [getActiveAudio, getSavedResumeVolume, setIsPlayingSync, animateActiveTo])
 
-  const nextTrack = useCallback(() => {
-    if (!tracks.length) return
-    const base = currentIndex >= 0 ? currentIndex : Math.max(selectedIndex, 0)
-    crossfadeToTrack(base < tracks.length - 1 ? base + 1 : 0)
-  }, [tracks.length, currentIndex, selectedIndex, crossfadeToTrack])
+  const executeNext = useCallback(async () => {
+    const list = tracksRef.current
+    if (!list.length) return
+    const baseIndex = currentIndexRef.current >= 0 ? currentIndexRef.current : Math.max(selectedIndexRef.current, 0)
+    const nextIndex = baseIndex < list.length - 1 ? baseIndex + 1 : 0
+    await executeCrossfadeToTrack(nextIndex)
+  }, [executeCrossfadeToTrack])
 
-  const prevTrack = useCallback(() => {
-    if (!tracks.length) return
-    const base = currentIndex >= 0 ? currentIndex : Math.max(selectedIndex, 0)
-    crossfadeToTrack(base > 0 ? base - 1 : tracks.length - 1)
-  }, [tracks.length, currentIndex, selectedIndex, crossfadeToTrack])
+  const executePrev = useCallback(async () => {
+    const list = tracksRef.current
+    if (!list.length) return
+    const baseIndex = currentIndexRef.current >= 0 ? currentIndexRef.current : Math.max(selectedIndexRef.current, 0)
+    const prevIndex = baseIndex > 0 ? baseIndex - 1 : list.length - 1
+    await executeCrossfadeToTrack(prevIndex)
+  }, [executeCrossfadeToTrack])
 
-  const playAll = useCallback(() => {
-    if (!tracks.length) return
-    setPlaybackMode('all')
-    setSelectedIndex(0)
-    crossfadeToTrack(0)
-  }, [tracks.length, setPlaybackMode, crossfadeToTrack])
+  const executeFadeOut = useCallback(async () => {
+    if (currentIndexRef.current < 0) return
+    const target = clamp(Number(settingsRef.current.fadeOutTarget), 0, 100)
+    await animateActiveTo(target, settingsRef.current.fadeOutSec)
+    trackLastVolumeRef.current = target
+  }, [animateActiveTo])
 
-  const handleEnded = useCallback((deckName) => {
-    if (activeDeckRef.current !== deckName || switchingRef.current) return
-
-    setIsPlaying(false)
-    setCurrentTime(0)
-
-    if (playbackMode === 'repeat' && currentIndex >= 0) {
-      crossfadeToTrack(currentIndex)
-      return
-    }
-
-    if (playbackMode === 'all' && currentIndex >= 0 && currentIndex < tracks.length - 1) {
-      crossfadeToTrack(currentIndex + 1)
-    }
-  }, [playbackMode, currentIndex, tracks.length, crossfadeToTrack])
-
-  const fadeOut = useCallback(() => {
-    fadeActiveTo(settings.fadeOutTarget, settings.fadeOutSec)
-  }, [fadeActiveTo, settings.fadeOutTarget, settings.fadeOutSec])
-
-  const fadeIn = useCallback(async () => {
-    if (currentIndex < 0) {
-      if (selectedIndex >= 0) await crossfadeToTrack(selectedIndex)
+  const executeFadeIn = useCallback(async () => {
+    if (currentIndexRef.current < 0) {
+      const index = selectedIndexRef.current >= 0 ? selectedIndexRef.current : (tracksRef.current.length ? 0 : -1)
+      if (index >= 0) await executeCrossfadeToTrack(index, settingsRef.current.fadeInTarget)
       return
     }
 
@@ -421,49 +482,166 @@ export default function App() {
       if (audio.paused) {
         const promise = audio.play()
         if (promise) await promise
-        setIsPlaying(true)
+        setIsPlayingSync(true)
       }
-      fadeActiveTo(settings.fadeInTarget, settings.fadeInSec)
+      const target = clamp(Number(settingsRef.current.fadeInTarget), 0, 100)
+      await animateActiveTo(target, settingsRef.current.fadeInSec)
+      trackLastVolumeRef.current = target
     } catch (error) {
-      console.warn('[BGM Controller] Fade In play failed:', error)
+      console.warn('[BGM Controller] Fade In failed:', error)
     }
-  }, [currentIndex, selectedIndex, crossfadeToTrack, getActiveAudio, fadeActiveTo, settings.fadeInTarget, settings.fadeInSec])
+  }, [getActiveAudio, setIsPlayingSync, animateActiveTo, executeCrossfadeToTrack])
+
+  const executeVolume = useCallback(async (target) => {
+    const nextVolume = clamp(Number(target), 0, 100)
+    if (currentIndexRef.current < 0) {
+      setLiveVolumeState(nextVolume)
+      return
+    }
+    await animateActiveTo(nextVolume, QUICK_SEC)
+    trackLastVolumeRef.current = nextVolume
+  }, [animateActiveTo])
+
+  const executeTrack = useCallback(async (index) => {
+    await executeCrossfadeToTrack(index)
+  }, [executeCrossfadeToTrack])
+
+  commandExecutorsRef.current = {
+    play: executePlay,
+    pause: executePause,
+    stop: executeStop,
+    prev: executePrev,
+    next: executeNext,
+    replay: executeReplay,
+    fadeOut: executeFadeOut,
+    fadeIn: executeFadeIn,
+    volume: executeVolume,
+    track: executeTrack,
+  }
+
+  const runCommand = useCallback(async (command) => {
+    commandBusyRef.current = true
+    setCommandStatus({ busy: true, current: command.label, queued: queuedCommandRef.current?.label || '' })
+
+    try {
+      const executor = commandExecutorsRef.current[command.type]
+      if (executor) await executor(command.payload)
+    } catch (error) {
+      console.warn(`[BGM Controller] Command failed: ${command.label}`, error)
+    }
+
+    const next = queuedCommandRef.current
+    queuedCommandRef.current = null
+
+    if (next) {
+      // Keep busy=true and immediately process only the one remembered command.
+      setCommandStatus({ busy: true, current: next.label, queued: '' })
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      await executeCommandRef.current(next)
+      return
+    }
+
+    commandBusyRef.current = false
+    setCommandStatus({ busy: false, current: '', queued: '' })
+  }, [])
+
+  executeCommandRef.current = runCommand
+
+  const submitCommand = useCallback((type, payload = null, label = type) => {
+    const command = { type, payload, label }
+
+    if (commandBusyRef.current) {
+      if (!queuedCommandRef.current) {
+        queuedCommandRef.current = command
+        setCommandStatus((prev) => ({ ...prev, queued: label }))
+      }
+      // If one next command is already queued, ignore additional inputs.
+      return
+    }
+
+    executeCommandRef.current(command)
+  }, [])
+
+  // Public/UI command wrappers. Every transition enters the same single-slot queue.
+  const playCurrent = useCallback(() => submitCommand('play', null, '재생'), [submitCommand])
+  const pauseWithFade = useCallback(() => submitCommand('pause', null, '일시정지'), [submitCommand])
+  const stopWithFade = useCallback(() => submitCommand('stop', null, '정지'), [submitCommand])
+  const replay = useCallback(() => submitCommand('replay', null, '다시 재생'), [submitCommand])
+  const nextTrack = useCallback(() => submitCommand('next', null, '다음곡'), [submitCommand])
+  const prevTrack = useCallback(() => submitCommand('prev', null, '이전곡'), [submitCommand])
+  const fadeOut = useCallback(() => submitCommand('fadeOut', null, `Fade Out ${settingsRef.current.fadeOutTarget}%`), [submitCommand])
+  const fadeIn = useCallback(() => submitCommand('fadeIn', null, `Fade In ${settingsRef.current.fadeInTarget}%`), [submitCommand])
+  const crossfadeToTrack = useCallback((index) => submitCommand('track', index, `${String(index + 1).padStart(2, '0')}번 트랙`), [submitCommand])
+
+  const playAll = useCallback(() => {
+    if (!tracksRef.current.length) return
+    setPlaybackMode('all')
+    setSelectedIndexSync(0)
+    submitCommand('track', 0, '전체 재생 시작')
+  }, [setPlaybackMode, setSelectedIndexSync, submitCommand])
+
+  const handleEnded = useCallback((deckName) => {
+    if (activeDeckRef.current !== deckName || switchingRef.current) return
+
+    setIsPlayingSync(false)
+    setCurrentTime(0)
+
+    const mode = settingsRef.current.playbackMode
+    const index = currentIndexRef.current
+    const count = tracksRef.current.length
+
+    if (mode === 'repeat' && index >= 0) {
+      submitCommand('track', index, '반복 재생')
+      return
+    }
+
+    if (mode === 'all' && index >= 0 && index < count - 1) {
+      submitCommand('track', index + 1, '전체 순차 다음곡')
+    }
+  }, [setIsPlayingSync, submitCommand])
 
   const moveTrack = useCallback((from, to) => {
-    if (from === to || from < 0 || to < 0 || from >= tracks.length || to >= tracks.length) return
+    const list = tracksRef.current
+    if (from === to || from < 0 || to < 0 || from >= list.length || to >= list.length) return
     setTracks((prev) => {
-      const currentId = currentIndex >= 0 ? prev[currentIndex]?.id : null
-      const selectedId = selectedIndex >= 0 ? prev[selectedIndex]?.id : null
+      const currentId = currentIndexRef.current >= 0 ? prev[currentIndexRef.current]?.id : null
+      const selectedId = selectedIndexRef.current >= 0 ? prev[selectedIndexRef.current]?.id : null
       const next = [...prev]
       const [moved] = next.splice(from, 1)
       next.splice(to, 0, moved)
-      setCurrentIndex(currentId ? next.findIndex((track) => track.id === currentId) : -1)
-      setSelectedIndex(selectedId ? next.findIndex((track) => track.id === selectedId) : -1)
+      tracksRef.current = next
+      setCurrentIndexSync(currentId ? next.findIndex((track) => track.id === currentId) : -1)
+      setSelectedIndexSync(selectedId ? next.findIndex((track) => track.id === selectedId) : -1)
       return next
     })
-  }, [tracks.length, currentIndex, selectedIndex])
+  }, [setCurrentIndexSync, setSelectedIndexSync])
 
   const deleteTrack = useCallback((index) => {
-    if (index === currentIndex && isPlaying) return
-    const target = tracks[index]
+    if (index === currentIndexRef.current && isPlayingRef.current) return
+    const target = tracksRef.current[index]
     if (!target) return
     URL.revokeObjectURL(target.url)
 
     setTracks((prev) => {
-      const currentId = currentIndex >= 0 ? prev[currentIndex]?.id : null
-      const selectedId = selectedIndex >= 0 ? prev[selectedIndex]?.id : null
+      const currentId = currentIndexRef.current >= 0 ? prev[currentIndexRef.current]?.id : null
+      const selectedId = selectedIndexRef.current >= 0 ? prev[selectedIndexRef.current]?.id : null
       const next = prev.filter((_, i) => i !== index)
+      tracksRef.current = next
       const nextCurrent = currentId && currentId !== target.id ? next.findIndex((track) => track.id === currentId) : -1
       let nextSelected = selectedId && selectedId !== target.id ? next.findIndex((track) => track.id === selectedId) : -1
       if (nextSelected < 0 && next.length) nextSelected = Math.min(index, next.length - 1)
-      setCurrentIndex(nextCurrent)
-      setSelectedIndex(nextSelected)
+      setCurrentIndexSync(nextCurrent)
+      setSelectedIndexSync(nextSelected)
       return next
     })
-  }, [tracks, currentIndex, selectedIndex, isPlaying])
+  }, [setCurrentIndexSync, setSelectedIndexSync])
 
   const clearAll = useCallback(() => {
-    cancelFade()
+    queuedCommandRef.current = null
+    commandBusyRef.current = false
+    setCommandStatus({ busy: false, current: '', queued: '' })
+    abortTransition()
+
     const a = deckARef.current
     const b = deckBRef.current
     ;[a, b].forEach((audio) => {
@@ -473,28 +651,21 @@ export default function App() {
       audio.load()
       audio.volume = 0
     })
-    tracks.forEach((track) => URL.revokeObjectURL(track.url))
+
+    tracksRef.current.forEach((track) => URL.revokeObjectURL(track.url))
+    tracksRef.current = []
     activeDeckRef.current = 'A'
     switchingRef.current = false
     setTracks([])
-    setCurrentIndex(-1)
-    setSelectedIndex(-1)
-    setIsPlaying(false)
+    setCurrentIndexSync(-1)
+    setSelectedIndexSync(-1)
+    setIsPlayingSync(false)
     setCurrentTime(0)
     setDuration(0)
-    setLiveVolumeState(0)
-  }, [tracks, cancelFade])
-
-  const actions = useMemo(() => ({
-    play: playCurrent,
-    pause: pauseWithFade,
-    stop: stopWithFade,
-    prev: prevTrack,
-    next: nextTrack,
-    replay,
-    fadeOut,
-    fadeIn,
-  }), [playCurrent, pauseWithFade, stopWithFade, prevTrack, nextTrack, replay, fadeOut, fadeIn])
+    const savedResume = getSavedResumeVolume()
+    trackLastVolumeRef.current = savedResume
+    setLiveVolumeState(savedResume)
+  }, [abortTransition, getSavedResumeVolume, setCurrentIndexSync, setSelectedIndexSync, setIsPlayingSync])
 
   useEffect(() => {
     const onKeyDown = (event) => {
@@ -511,23 +682,30 @@ export default function App() {
       const volumeMatch = event.code.match(/^(?:Digit|Numpad)([0-9])$/)
       if (volumeMatch) {
         event.preventDefault()
-        fadeActiveTo(Number(volumeMatch[1]) * 10, QUICK_SEC)
+        const target = Number(volumeMatch[1]) * 10
+        submitCommand('volume', target, `음량 ${target}%`)
         return
       }
 
       const action = Object.keys(keymap).find((name) => keymap[name] === event.code)
-      if (action && actions[action]) {
+      if (action) {
         event.preventDefault()
-        actions[action]()
+        const label = ACTION_LABELS[action] || action
+        submitCommand(action, null, label)
       }
     }
 
     document.addEventListener('keydown', onKeyDown)
     return () => document.removeEventListener('keydown', onKeyDown)
-  }, [bindingAction, keymap, actions, fadeActiveTo])
+  }, [bindingAction, keymap, submitCommand])
 
   const updateSetting = (key, value) => {
-    setSettings((prev) => ({ ...prev, [key]: Number(value) }))
+    let nextValue = Number(value)
+    if (!Number.isFinite(nextValue)) nextValue = 0
+    if (['fadeOutTarget', 'fadeInTarget', 'resumeVolume'].includes(key)) nextValue = clamp(nextValue, 0, 100)
+    if (['fadeOutSec', 'fadeInSec'].includes(key)) nextValue = Math.max(0.1, nextValue)
+    if (key === 'autoFadeSec') nextValue = Math.max(0, nextValue)
+    setSettingsSync((prev) => ({ ...prev, [key]: nextValue }))
   }
 
   const handleTimeUpdate = (deckName, event) => {
@@ -541,6 +719,7 @@ export default function App() {
   }
 
   const seek = (event) => {
+    if (commandBusyRef.current) return
     const audio = getActiveAudio()
     if (!audio || !audio.duration) return
     const rect = event.currentTarget.getBoundingClientRect()
@@ -554,7 +733,7 @@ export default function App() {
       <header className="topbar">
         <div>
           <h1>Event BGM Controller <span>v{VERSION}</span></h1>
-          <p>Dual-deck Web Audio · Smooth Fade · Single / Repeat / Sequential Playlist</p>
+          <p>Dual-deck Web Audio · Queued Control · Smooth Fade · Single / Repeat / Sequential Playlist</p>
         </div>
         <button className={dirty ? 'saveButton dirty' : 'saveButton saved'} disabled={!dirty} onClick={saveConfig}>
           {dirty ? '변경한 값 저장' : '저장됨'}
@@ -640,9 +819,14 @@ export default function App() {
               <button onClick={nextTrack}>다음 ⏭</button>
             </div>
 
+            <div className={commandStatus.busy ? 'commandStatus busy' : 'commandStatus'}>
+              <span>{commandStatus.busy ? `처리 중 · ${commandStatus.current}` : '조작 대기'}</span>
+              <strong>{commandStatus.queued ? `다음 · ${commandStatus.queued}` : commandStatus.busy ? '추가 입력 1개만 예약 가능' : 'READY'}</strong>
+            </div>
+
             <div className="volumeCard">
               <div className="volumeHeader">
-                <div><div className="eyebrow">CURRENT VOLUME</div><p>숫자키 0~9 → 0~90% / 1.5초 Smooth</p></div>
+                <div><div className="eyebrow">CURRENT VOLUME</div><p>기본 재생 10% · 숫자키 0~9는 1.5초 Smooth · 전환 중 첫 입력 1개만 다음 명령으로 예약</p></div>
                 <div className="volumeValue">{Math.round(liveVolume)}<span>%</span></div>
               </div>
 
@@ -655,7 +839,8 @@ export default function App() {
                 min="0"
                 max="100"
                 value={Math.round(liveVolume)}
-                onChange={(e) => { cancelFade(); setLiveVolume(e.target.value) }}
+                disabled={commandStatus.busy}
+                onChange={(e) => setLiveVolume(e.target.value)}
               />
               <div className="volumeKeys">{Array.from({ length: 10 }, (_, i) => <div key={i}><strong>{i}</strong><span>{i * 10}%</span></div>)}</div>
             </div>
@@ -675,11 +860,12 @@ export default function App() {
               <div className="fadeButtons"><button className="dangerButton" onClick={fadeOut}>Fade Out [</button><button className="primaryButton" onClick={fadeIn}>Fade In ]</button></div>
             </ControlBox>
 
-            <ControlBox title="Stop / Pause 자동 Fade">
+            <ControlBox title="Stop / Pause 자동 Fade & 재생 복원">
               <div className="formGrid">
                 <NumberField label="자동 Fade 시간(초)" value={settings.autoFadeSec} min="0" step="0.1" onChange={(v) => updateSetting('autoFadeSec', v)} />
-                <NumberField label="재생 복원 볼륨(%)" value={settings.resumeVolume} min="0" max="100" onChange={(v) => updateSetting('resumeVolume', v)} />
+                <NumberField label="재생 시작/복원 볼륨(%)" value={settings.resumeVolume} min="0" max="100" onChange={(v) => updateSetting('resumeVolume', v)} />
               </div>
+              <p className="hint"><strong>기본 10%.</strong> 변경 후 상단 ‘변경한 값 저장’을 눌러야 재생 버튼에 적용됩니다. Pause/Stop은 0%까지 내려가지만 이 저장값을 덮어쓰지 않습니다.</p>
             </ControlBox>
 
             <ControlBox title="Keyboard Shortcuts">
